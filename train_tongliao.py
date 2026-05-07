@@ -28,11 +28,11 @@ def main():
 
     import argparse
     parser = argparse.ArgumentParser(description="Train YOLO11 on tongliao_all")
-    parser.add_argument("--model", default="yolo11m.pt", help="Model .pt or .yaml path")
+    parser.add_argument("--model", default="yolo11s.pt", help="Model .pt or .yaml path")
     parser.add_argument("--epochs", type=int, default=100)
-    parser.add_argument("--batch", type=int, default=64)
+    parser.add_argument("--batch", type=int, default=16)
     parser.add_argument("--imgsz", type=int, default=640)
-    parser.add_argument("--device", default="0,1")
+    parser.add_argument("--device", default="0")
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--lr0", type=float, default=0.01)
     parser.add_argument("--patience", type=int, default=30)
