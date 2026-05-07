@@ -1,0 +1,13 @@
+# Tongliao dataset for object detection
+# Dataset root dir — used as base for train/val paths below.
+# Keep as relative path; ultralytics resolves it relative to this YAML file.
+path: tongliao_all
+train: train/images
+val: val/images
+
+names:
+  0: lost
+  1: move
+  2: normal
+  3: pole
+  4: transformer
