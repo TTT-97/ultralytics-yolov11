@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Diagnose pole detection issues: confusion matrix + per-class recall."""
+"""Diagnose detection issues: confusion matrix + per-class Precision/Recall/F1."""
 
+import argparse
 import sys
 from pathlib import Path
 
@@ -10,11 +11,17 @@ sys.path = [p for p in sys.path
 
 from ultralytics import YOLO
 
-model = YOLO("v11_best.pt")
-r = model.val(data="tongliao_all.yaml", imgsz=640, device=0, plots=True,
+parser = argparse.ArgumentParser()
+parser.add_argument("--model", default="v11s_best.pt")
+parser.add_argument("--data", default="tongliao_all.yaml")
+parser.add_argument("--device", default="0")
+args = parser.parse_args()
+
+model = YOLO(args.model)
+r = model.val(data=args.data, imgsz=640, device=args.device, plots=True,
               save_conf=True, save_txt=True)
 
-print("\n### Per-Class Breakdown ###")
+print(f"\n### Per-Class Breakdown ({args.model}) ###")
 for cid, name in r.names.items():
     p = r.box.p[cid] if cid < len(r.box.p) else -1
     rec = r.box.r[cid] if cid < len(r.box.r) else -1
@@ -27,4 +34,4 @@ cm_paths = list(Path.cwd().glob("runs/val/**/confusion_matrix.png"))
 for p in cm_paths:
     print(f"  {p}")
 
-print("\nDone. Copy the confusion_matrix.png to local and check which classes pole is confused with.")
+print("\nDone.")
