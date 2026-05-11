@@ -2,7 +2,8 @@
   "permissions": {
     "allow": [
       "Bash(awk '{print $1}')",
-      "Bash(sort -k2 -n)"
+      "Bash(sort -k2 -n)",
+      "Bash(python -c \"import ast; ast.parse\\(open\\('augment_data.py', encoding='utf-8'\\).read\\(\\)\\); print\\('Syntax OK'\\)\")"
     ]
   }
 }

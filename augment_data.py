@@ -161,6 +161,68 @@ def collect_backgrounds(data_dir, num_bg=200):
     return backgrounds
 
 
+# ── Synthetic backgrounds ───────────────────────────────────────
+def add_synthetic_backgrounds(backgrounds, num_each=50):
+    """Add diverse synthetic backgrounds to improve env generalization."""
+    h, w = 640, 640
+
+    # 1. Solid color + slight noise
+    for _ in range(num_each):
+        c = np.random.randint(30, 225, (3,), dtype=np.uint8)
+        img = np.full((h, w, 3), c.tolist(), dtype=np.uint8)
+        noise = np.random.randint(-8, 9, (h, w, 3), dtype=np.int16)
+        img = np.clip(img.astype(np.int16) + noise, 0, 255).astype(np.uint8)
+        backgrounds.append({"image": img, "avg_color": img.mean(axis=(0, 1))})
+
+    # 2. Gradient (horizontal / vertical / diagonal)
+    for _ in range(num_each):
+        c1 = np.random.randint(30, 225, (3,), dtype=np.uint8).astype(np.float32)
+        c2 = np.random.randint(30, 225, (3,), dtype=np.uint8).astype(np.float32)
+        direction = random.choice(["h", "v", "diag"])
+        if direction == "h":
+            t = np.linspace(0, 1, w, dtype=np.float32).reshape(1, w, 1)
+        elif direction == "v":
+            t = np.linspace(0, 1, h, dtype=np.float32).reshape(h, 1, 1)
+        else:
+            t = (np.linspace(0, 1, h, dtype=np.float32).reshape(h, 1, 1) +
+                 np.linspace(0, 1, w, dtype=np.float32).reshape(1, w, 1)) / 2
+        img = (c1 * (1 - t) + c2 * t).astype(np.uint8)
+        backgrounds.append({"image": img, "avg_color": img.mean(axis=(0, 1))})
+
+    # 3. Gaussian noise texture (simulates grass/gravel etc.)
+    for _ in range(num_each):
+        base = np.random.randint(30, 180, (3,), dtype=np.uint8).astype(np.float32)
+        noise = np.random.randn(h, w, 3).astype(np.float32) * 30
+        img = np.clip(base.reshape(1, 1, 3) + noise, 0, 255).astype(np.uint8)
+        img = cv2.GaussianBlur(img, (5, 5), 0)
+        backgrounds.append({"image": img, "avg_color": img.mean(axis=(0, 1))})
+
+    # 4. Grid / stripe patterns
+    for _ in range(num_each):
+        c1 = np.random.randint(30, 200, (3,), dtype=np.uint8)
+        c2 = np.random.randint(30, 200, (3,), dtype=np.uint8)
+        gs = random.randint(20, 80)
+        ptype = random.choice(["grid", "stripe_h", "stripe_v"])
+        img = np.zeros((h, w, 3), dtype=np.uint8)
+        if ptype == "grid":
+            for i in range(0, h, gs):
+                for j in range(0, w, gs):
+                    img[i:i + gs // 2, j:j + gs // 2] = c1.tolist()
+            img[img.sum(axis=2) == 0] = c2.tolist()
+        elif ptype == "stripe_h":
+            for i in range(0, h, gs):
+                color = c1.tolist() if (i // gs) % 2 == 0 else c2.tolist()
+                img[i:i + gs // 2, :] = color
+        else:
+            for j in range(0, w, gs):
+                color = c1.tolist() if (j // gs) % 2 == 0 else c2.tolist()
+                img[:, j:j + gs // 2] = color
+        backgrounds.append({"image": img, "avg_color": img.mean(axis=(0, 1))})
+
+    print(f"  Added {num_each * 4} synthetic backgrounds")
+    return backgrounds
+
+
 # ── Paste ───────────────────────────────────────────────────────
 def paste_object(bg, obj_img, x, y, scale, rotation, flip, allow_partial=False):
     """Paste with light feathered edge, no color change. Returns (bg, bbox_or_None).
@@ -403,12 +465,7 @@ def main():
     # 2. Collect backgrounds
     print(f"\n[2/4] Collecting backgrounds...")
     backgrounds = collect_backgrounds(data_dir, args.bg_count)
-    if len(backgrounds) < 10:
-        print("Too few, adding noise backgrounds.")
-        for _ in range(50):
-            c = np.random.randint(0, 255, (3,), dtype=np.uint8)
-            img = np.full((640, 640, 3), c.tolist(), dtype=np.uint8)
-            backgrounds.append({"image": img, "avg_color": c.astype(np.float32)})
+    backgrounds = add_synthetic_backgrounds(backgrounds, num_each=50)
 
     if args.close_up > 0:
         close_up_classes = [int(c.strip()) for c in args.close_up_classes.split(",")]
