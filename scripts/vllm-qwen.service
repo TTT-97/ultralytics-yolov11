@@ -1,0 +1,22 @@
+[Unit]
+Description=vLLM Qwen3.5-9B Service
+After=network.target
+
+[Service]
+Type=simple
+User=root
+Environment="CUDA_VISIBLE_DEVICES=0"
+WorkingDirectory=/ai/tlf_work
+ExecStart=/ai/tlf_work/venvs/vllm/bin/vllm serve /ai/tlf_work/models/Qwen/Qwen3.5-9B \
+    --host 0.0.0.0 \
+    --port 8000 \
+    --gpu-memory-utilization 0.90 \
+    --max-model-len 32768 \
+    --served-model-name qwen3.5-9b \
+    --reasoning-parser qwen3 \
+    --trust-remote-code
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
