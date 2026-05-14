@@ -5,7 +5,8 @@
       "Bash(sort -k2 -n)",
       "Bash(python -c \"import ast; ast.parse\\(open\\('augment_data.py', encoding='utf-8'\\).read\\(\\)\\); print\\('Syntax OK'\\)\")",
       "Bash(python -c \"import ast; ast.parse\\(open\\('detect_compare.py', encoding='utf-8'\\).read\\(\\)\\); print\\('Syntax OK'\\)\")",
-      "WebFetch(domain:www.modelscope.cn)"
+      "WebFetch(domain:www.modelscope.cn)",
+      "WebFetch(domain:modelscope.cn)"
     ]
   }
 }

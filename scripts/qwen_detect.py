@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """
-纯 Qwen3.5-9B 目标检测：看图 → 输出 YOLO 格式标签
-不依赖 YOLO，Qwen 直接判断图中目标位置和类别。
+Qwen 两阶段目标检测：定位 → 裁剪放大 → 分类
+1. 阶段一：全图找所有底座位置（粗框）
+2. 阶段二：以候选框 3 倍范围裁剪，分类 lost/move/normal
+   裁剪图保存到 out_dir/crops/
 """
 
 import base64
@@ -12,79 +14,57 @@ import cv2
 from openai import OpenAI
 
 QWEN_URL = "http://localhost:8000/v1"
-QWEN_MODEL = "qwen3.5-9b"
+QWEN_MODEL = "qwen3.6-27b"
 
-CLASS_NAMES = {0: "lost", 1: "move", 2: "normal", 3: "pole", 4: "transformer"}
+# Default few-shot example images (relative to project root)
+_EXAMPLES_DIR = Path(__file__).resolve().parent.parent / "examples"
+
+CLASS_NAMES = {0: "lost", 1: "move", 2: "normal"}
 CLASS_IDS = {v: k for k, v in CLASS_NAMES.items()}
 
-SYSTEM_PROMPT = """你是电力巡检目标检测器。分析图片，找出以下5类目标并输出YOLO格式标签。
+LOCALIZE_PROMPT = """你是电力巡检检测器。找出图中所有的水泥底座（不管上面有没有箱子）。
 
-=== 类别定义 ===
+水泥底座特征：平坦的白色/灰色矩形台子，通常比上面的箱子大一圈。即使是空底座也要找出来。
 
-0 lost (空位/遗失):
-  - 外观: 白色的水泥底座/基础垫,呈方形或矩形,表面裸露无箱子遮盖
-  - 位置: 通常在地面
-  - 关键特征: 有螺栓孔或预埋件,周围可能有正常箱子作对比
-  - 与normal的区别: lost只有底座没有箱子,normal底座上有一个完整箱体
+对每个底座输出一行，用占位class=0:
+0 <x中心> <y中心> <宽度> <高度>
 
-1 move (移位/歪斜):
-  - 外观: 箱子在底座上但明显偏移,或箱子倾斜不水平
-  - 关键特征: 箱子边缘与底座边缘不平行,存在明显错位
-  - 与normal的区别: move的箱子与底座有错位,normal的箱子与底座完美对齐
+坐标归一化到0-1（像素坐标除以图片宽高）。
+框要包含底座+上面的箱子（整体）。
+只输出坐标行。无目标输出 NONE"""
 
-2 normal (正常箱子):
-  - 外观: 绿色/蓝色箱体,矩形,边角锐利
-  - 表面: 平整,锐利的边缘,没有明显变形或损坏
-  - 位置: 位于土地、草地上,箱子与底座边缘齐平
-  - 这是最常见的类别
+CLASSIFY_PROMPT = """你是电力巡检检测器。图中是水泥底座区域的放大图。判断底座状态，只输出一个词。
 
-3 pole (电线杆):
-  - 外观: 细长的竖直圆柱/圆锥,水泥或钢制
-  - 尺寸: 高度远大于宽度,通常从图片底部延伸到顶部
-  - 关键特征: 顶部可能有横担、绝缘子,杆体颜色为灰色/褐色
+=== 三类状态定义 ===
+lost: 底座上没有箱子。能看到裸露的底座顶面。
+normal: 底座上有箱子，箱子端正对齐，处于正常的安装位置。
+move: 底座上有箱子，但箱子位置发生了变化。只要和正常位置有一点点偏差就是 move，包括旋转、平移、倾斜、翘起等。
 
-4 transformer (变压器):
-  - 外观: 较大的电塔,为金属结构
-  - 尺寸: 比pole更宽更大,底座通常为矩形
-  - 关键特征: 散热鳍片和顶部套管是最明显标志
+=== 判断方法 ===
+1. 确认底座上有没有箱子 → 没有就是 lost
+2. 有箱子 → 查看是否有任何位置偏移 → 有一点偏移就是 move
+3. 完全端正无偏移 → normal
 
-=== 坐标估算方法 ===
+注意：宁可错判为 move，不可漏判。有任何疑问就输出 move。
 
-将图片在脑中分成3x3=9个等分区域:
-  ┌─────┬─────┬─────┐
-  │ 左上 │ 中上 │ 右上 │  ← y≈0.00-0.33
-  ├─────┼─────┼─────┤
-  │ 左中 │ 正中 │ 右中 │  ← y≈0.33-0.67
-  ├─────┼─────┼─────┤
-  │ 左下 │ 中下 │ 右下 │  ← y≈0.67-1.00
-  └─────┴─────┴─────┘
-    ↑       ↑       ↑
-  x≈0-0.33 x≈0.33-0.67 x≈0.67-1.0
-
-对于每个目标:
-1. 先确定它在哪个格子(如"左中区域")
-2. 再细化在该格子内的偏移量
-3. 宽度=目标实际宽/图片总宽,高度=目标实际高/图片总高
-4. 坐标值取0到1之间的小数,保留2-3位即可
-
-=== 输出格式(严格执行) ===
-每行一个目标: <类别ID> <x中心> <y中心> <宽度> <高度>
-示例: 2 0.52 0.41 0.12 0.18
-
-规则:
-- 一个目标一行
-- 只输出坐标行,不输出标题/序号/解释/markdown
-- 如果没有检测到任何目标,只输出一个单词: NONE
-- 宁可多检,不要漏检
-- 不确定类别时选最接近的,不要跳过
-"""
+只输出一个词: lost / move / normal"""
 
 
-def detect_with_qwen(image_bgr, qwen_url=QWEN_URL, max_tokens=8192):
-    """Send image to Qwen, get YOLO-format labels back."""
+def _encode_image(image_bgr):
+    """Encode BGR image to base64 JPEG string."""
+    h, w = image_bgr.shape[:2]
+    if max(h, w) > 600:
+        scale = 600 / max(h, w)
+        image_bgr = cv2.resize(image_bgr, (int(w * scale), int(h * scale)))
+    _, jpg = cv2.imencode(".jpg", image_bgr, [cv2.IMWRITE_JPEG_QUALITY, 85])
+    return base64.b64encode(jpg).decode()
+
+
+def qwen_chat(image_bgr, system_prompt, user_text, qwen_url, max_tokens=512, temperature=0.1):
+    """Send image to Qwen, return text response."""
     h, w = image_bgr.shape[:2]
 
-    # Resize to save vision tokens (max 800px — larger images burn tokens fast)
+    # Resize large images to save tokens
     if max(h, w) > 800:
         scale = 800 / max(h, w)
         image_bgr = cv2.resize(image_bgr, (int(w * scale), int(h * scale)))
@@ -98,35 +78,42 @@ def detect_with_qwen(image_bgr, qwen_url=QWEN_URL, max_tokens=8192):
         model=QWEN_MODEL,
         messages=[{
             "role": "system",
-            "content": SYSTEM_PROMPT,
+            "content": system_prompt,
         }, {
             "role": "user",
             "content": [
                 {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{img_b64}"}},
-                {"type": "text", "text": f"Image size: {w}x{h}. Detect all objects and output YOLO format labels."},
+                {"type": "text", "text": user_text},
             ],
         }],
         max_tokens=max_tokens,
-        temperature=0.1,
+        temperature=temperature,
         extra_body={"chat_template_kwargs": {"enable_thinking": False}},
     )
     msg = resp.choices[0].message
     reasoning = getattr(msg, "reasoning", "") or getattr(msg, "reasoning_content", "") or ""
     if reasoning:
-        print(f"\n=== Reasoning ({len(reasoning)} chars) ===")
-        print(reasoning[-500:])  # last 500 chars
-        print("==============================\n")
-    content = msg.content or ""
-    if not content.strip() and reasoning:
-        print("WARNING: thinking consumed all tokens, content is empty. Try increasing --max-tokens.")
-    return content, (h, w)
+        print(f"  [reasoning: {len(reasoning)} chars]")
+    return (msg.content or "").strip(), (h, w)
 
 
-def parse_detections(text):
-    """Parse Qwen output into list of (cls_id, x, y, w, h) normalized."""
-    dets = []
+def localize_objects(image_bgr, qwen_url=QWEN_URL, max_tokens=2048):
+    """Stage 1: Find all bases in full image, return list of normalized bboxes."""
+    h, w = image_bgr.shape[:2]
+    content, (resized_h, resized_w) = qwen_chat(
+        image_bgr, LOCALIZE_PROMPT,
+        f"Detect all concrete bases. Output normalized YOLO format. Image is {w}x{h}px.",
+        qwen_url, max_tokens,
+    )
+    bboxes = _parse_bboxes(content, resized_w, resized_h)
+    return bboxes
+
+
+def _parse_bboxes(text, img_w, img_h):
+    """Parse YOLO-format lines into list of normalized (cx, cy, w, h). Class is ignored."""
+    bboxes = []
     if not text:
-        return dets
+        return bboxes
     for line in text.strip().split("\n"):
         line = line.strip()
         if not line or line.upper() == "NONE":
@@ -136,19 +123,101 @@ def parse_detections(text):
         parts = line.split()
         if len(parts) >= 5:
             try:
-                cls_id = int(parts[0])
-                x, y, w_box, h_box = map(float, parts[1:5])
-                if cls_id in CLASS_NAMES and 0 <= x <= 1 and 0 <= y <= 1:
-                    dets.append((cls_id, x, y, w_box, h_box))
+                cx, cy, bw, bh = map(float, parts[1:5])
+                if cx > 1.5 or cy > 1.5:
+                    cx, cy = cx / img_w, cy / img_h
+                    bw, bh = bw / img_w, bh / img_h
+                cx, cy = max(0.0, min(1.0, cx)), max(0.0, min(1.0, cy))
+                bw, bh = max(0.01, min(1.0, bw)), max(0.01, min(1.0, bh))
+                bboxes.append((cx, cy, bw, bh))
             except (ValueError, IndexError):
                 continue
-    return dets
+    return bboxes
+
+
+def crop_region(image_bgr, cx, cy, bw, bh):
+    """Crop with 3x expansion around the bbox, resize so max dim = 600."""
+    h, w = image_bgr.shape[:2]
+
+    x1 = int((cx - bw * 2.5) * w)
+    y1 = int((cy - bh * 2.5) * h)
+    x2 = int((cx + bw * 2.5) * w)
+    y2 = int((cy + bh * 2.5) * h)
+
+    x1, y1 = max(0, x1), max(0, y1)
+    x2, y2 = min(w, x2), min(h, y2)
+
+    crop = image_bgr[y1:y2, x1:x2]
+    if crop.size == 0:
+        return None
+
+    ch, cw = crop.shape[:2]
+    if max(ch, cw) > 600:
+        scale = 600 / max(ch, cw)
+        crop = cv2.resize(crop, (int(cw * scale), int(ch * scale)))
+
+    return crop
+
+
+def classify_crop(crop_bgr, examples, qwen_url=QWEN_URL):
+    """Stage 2: Classify a cropped region as lost/move/normal, with few-shot examples."""
+    # Build messages: system + example images + query
+    messages = [{"role": "system", "content": CLASSIFY_PROMPT}]
+
+    example_labels = [
+        ("normal", "这是 normal — 箱子端正，与底座对齐，处于正常安装位置"),
+        ("move", "这是 move — 箱子位置发生了偏移（旋转/平移/倾斜等）"),
+        ("lost", "这是 lost — 底座上没有箱子，能看到裸露的底座顶面"),
+    ]
+    for name, label_text in example_labels:
+        if examples.get(name) is not None:
+            img_b64 = _encode_image(examples[name])
+            messages.append({
+                "role": "user",
+                "content": [
+                    {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{img_b64}"}},
+                    {"type": "text", "text": label_text},
+                ],
+            })
+
+    # Add query image
+    query_b64 = _encode_image(crop_bgr)
+    messages.append({
+        "role": "user",
+        "content": [
+            {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{query_b64}"}},
+            {"type": "text", "text": "分类这张图。只输出一个词: lost / move / normal"},
+        ],
+    })
+
+    client = OpenAI(base_url=qwen_url, api_key="EMPTY")
+    resp = client.chat.completions.create(
+        model=QWEN_MODEL,
+        messages=messages,
+        max_tokens=32,
+        temperature=0.1,
+        extra_body={"chat_template_kwargs": {"enable_thinking": False}},
+    )
+    content = (resp.choices[0].message.content or "").strip()
+    content_lower = content.lower().strip()
+    for name, cls_id in CLASS_IDS.items():
+        if name in content_lower:
+            return cls_id
+    # If model output doesn't match, try harder
+    if "空" in content or "裸露" in content or "没有" in content:
+        return 0  # lost
+    if "偏" in content or "移" in content or "倾斜" in content or "歪" in content or "不平行" in content:
+        return 1  # move
+    if "正常" in content or "端正" in content or "居中" in content or "平行" in content:
+        return 2  # normal
+    print(f"  WARNING: unparseable classification: '{content}'")
+    return 2  # default to normal
 
 
 def draw_on_image(image_bgr, dets):
     """Draw bounding boxes on image from parsed detections."""
     h, w = image_bgr.shape[:2]
-    colors = {0: (0, 0, 255), 1: (0, 255, 0), 2: (255, 0, 0), 3: (0, 255, 255), 4: (255, 0, 255)}
+    colors = {0: (0, 0, 255), 1: (0, 255, 0), 2: (255, 0, 0)}
 
     for cls_id, cx, cy, bw, bh in dets:
         x1 = int((cx - bw / 2) * w)
@@ -168,64 +237,98 @@ def draw_on_image(image_bgr, dets):
 
 def main():
     import argparse
-    parser = argparse.ArgumentParser(description="Qwen3.5-9B object detection → YOLO labels")
+    parser = argparse.ArgumentParser(description="Qwen two-stage detection: localize → crop → classify")
     parser.add_argument("--image", required=True, help="Input image path")
-    parser.add_argument("--draw", default=None, help="Save annotated image (optional)")
-    parser.add_argument("--labels", default=None, help="Save labels to .txt file")
     parser.add_argument("--qwen", default=QWEN_URL, help="Qwen API URL")
-    parser.add_argument("--out-dir", default="qwen_output", help="Output directory (default: qwen_output)")
-    parser.add_argument("--max-tokens", type=int, default=8192, help="Max tokens for Qwen response (default: 8192)")
+    parser.add_argument("--out-dir", default="qwen_output", help="Output directory")
+    parser.add_argument("--max-tokens", type=int, default=2048, help="Max tokens for stage 1")
+    parser.add_argument("--example-normal", default=None, help="Few-shot example image for 'normal' class")
+    parser.add_argument("--example-move", default=None, help="Few-shot example image for 'move' class")
+    parser.add_argument("--example-lost", default=None, help="Few-shot example image for 'lost' class")
     args = parser.parse_args()
 
-    # Create output directory
+    # Load few-shot examples (CLI arg overrides default in <project>/examples/)
+    examples = {}
+    for name, cli_path in [("normal", args.example_normal), ("move", args.example_move), ("lost", args.example_lost)]:
+        path = cli_path or (_EXAMPLES_DIR / f"{name}.jpg")
+        if path:
+            img = cv2.imread(str(path))
+            if img is None:
+                if cli_path:
+                    print(f"WARNING: Cannot read example image: {path}")
+            else:
+                examples[name] = img
+                print(f"Example [{name}]: {path}")
+
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
+    stem = Path(args.image).stem
 
-    print(f"Loading image: {args.image}")
+    print(f"\nLoading: {args.image}")
     frame = cv2.imread(args.image)
     if frame is None:
         print(f"ERROR: Cannot read {args.image}")
         sys.exit(1)
 
     orig_h, orig_w = frame.shape[:2]
-    print(f"Image size: {orig_w}x{orig_h}")
-    print(f"Output dir: {out_dir}")
-    print("Detecting with Qwen3.5-9B ...")
+    print(f"Image: {orig_w}x{orig_h}")
 
-    raw_output, (resized_h, resized_w) = detect_with_qwen(frame, args.qwen, args.max_tokens)
+    # === Stage 1: Localize ===
+    print(f"\n[Stage 1] Localizing bases with {QWEN_MODEL} ...")
+    bboxes = localize_objects(frame, args.qwen, args.max_tokens)
 
-    print(f"\n=== Qwen Raw Output ===")
-    print(raw_output)
-    print(f"=======================")
+    print(f"  Found {len(bboxes)} base(s)")
+    if not bboxes:
+        print("No bases detected, exiting.")
+        return
 
-    dets = parse_detections(raw_output)
+    # === Stage 2: Classify each crop ===
+    crops_dir = out_dir / "crops"
+    crops_dir.mkdir(parents=True, exist_ok=True)
+    print(f"\n[Stage 2] Classifying each crop (3x expansion) ...")
+    dets = []
+    for i, (cx, cy, bw, bh) in enumerate(bboxes):
+        crop = crop_region(frame, cx, cy, bw, bh)
+        if crop is None:
+            print(f"  [{i+1}/{len(bboxes)}] crop failed, skipping")
+            continue
 
-    stem = Path(args.image).stem
+        # Save crop immediately (before classification, in case API fails)
+        crop_path = crops_dir / f"{i+1:02d}.jpg"
+        ok = cv2.imwrite(str(crop_path), crop)
+        print(f"  [{i+1}/{len(bboxes)}] crop {crop.shape[1]}x{crop.shape[0]} saved={ok} → {crop_path}", flush=True)
+        print(f"         classifying → ", end="", flush=True)
+        try:
+            cls_id = classify_crop(crop, examples, args.qwen)
+        except Exception as e:
+            print(f"ERROR: {e}")
+            continue
+        name = CLASS_NAMES[cls_id]
+        print(f"{name}")
+        dets.append((cls_id, cx, cy, bw, bh))
 
-    if not dets:
-        print("\nNo objects detected or failed to parse output.")
-    else:
-        print(f"\nDetected {len(dets)} objects:")
-        cls_counts = {}
-        for cls_id, cx, cy, bw, bh in dets:
-            name = CLASS_NAMES[cls_id]
-            cls_counts[name] = cls_counts.get(name, 0) + 1
-            print(f"  {name:12s}  cx={cx:.4f}  cy={cy:.4f}  w={bw:.4f}  h={bh:.4f}")
+    # === Results ===
+    print(f"\n{'='*50}")
+    print(f"Results: {len(dets)} objects")
+    cls_counts = {}
+    for cls_id, cx, cy, bw, bh in dets:
+        name = CLASS_NAMES[cls_id]
+        cls_counts[name] = cls_counts.get(name, 0) + 1
+        print(f"  {name:8s}  cx={cx:.4f}  cy={cy:.4f}  w={bw:.4f}  h={bh:.4f}")
+    print(f"Summary: " + ", ".join(f"{k}={v}" for k, v in cls_counts.items()))
 
-        print(f"\nSummary: " + ", ".join(f"{k}={v}" for k, v in cls_counts.items()))
+    # Save labels
+    labels_path = out_dir / f"{stem}.txt"
+    lines = [f"{c} {x:.6f} {y:.6f} {w:.6f} {h:.6f}" for c, x, y, w, h in dets]
+    with open(labels_path, "w") as f:
+        f.write("\n".join(lines))
+    print(f"\nLabels saved: {labels_path}")
 
-        # Save labels
-        labels_path = args.labels or out_dir / f"{stem}.txt"
-        lines = [f"{c} {x:.6f} {y:.6f} {w:.6f} {h:.6f}" for c, x, y, w, h in dets]
-        with open(labels_path, "w") as f:
-            f.write("\n".join(lines))
-        print(f"Labels saved: {labels_path}")
-
-        # Draw
-        draw_path = args.draw or out_dir / f"{stem}.jpg"
-        annotated = draw_on_image(frame.copy(), dets)
-        cv2.imwrite(str(draw_path), annotated)
-        print(f"Annotated image saved: {draw_path}")
+    # Save annotated image
+    draw_path = out_dir / f"{stem}.jpg"
+    annotated = draw_on_image(frame.copy(), dets)
+    cv2.imwrite(str(draw_path), annotated)
+    print(f"Annotated saved: {draw_path}")
 
 
 if __name__ == "__main__":
